@@ -1,6 +1,8 @@
 # Vendored copy of `hayro` (renderer only) from https://github.com/LaurenzV/hayro at rev af0dc88,
-# patched in via `[patch]` in the workspace manifest. Local change: `RenderSettings::skip_text`
-# (render a page's graphics without its text, used as the background of `Fidèle` documents).
+# patched in via `[patch]` in the workspace manifest. Local changes: `RenderSettings::skip_text`
+# (render a page's graphics without its text, used as the background of `Fidèle` documents), and
+# big images decoded once then kept halved (`src/image_cache.rs`: a Canva photo behind every page
+# was decoded in full for each page render).
 [package]
 name = "hayro"
 version = "0.8.0"

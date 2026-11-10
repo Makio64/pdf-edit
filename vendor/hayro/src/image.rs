@@ -1,4 +1,5 @@
 use crate::Renderer;
+use crate::image_cache;
 use fearless_simd::{Level, Select, Simd, SimdBase, SimdInto, mask8x32, u8x32, u16x16};
 use hayro_interpret::util::x_y_advances;
 use hayro_interpret::{FillRule, ImageData, ImageDrawProps, LumaData, Paint, RgbData};
@@ -547,15 +548,60 @@ impl Renderer<'_> {
                 );
             }
             hayro_interpret::Image::Raster(r) => {
-                r.with_rgba(
-                    |image, alpha| {
-                        let (sx, sy) = image.scale_factors();
-                        transform *= Affine::scale_non_uniform(sx as f64, sy as f64);
-                        self.ctx.set_transform(transform);
-                        self.draw_image(image, alpha);
-                    },
-                    Some((target_width, target_height)),
-                );
+                // Modified for PDF Edit: a big image drawn small is halved first and kept (see
+                // `image_cache`).
+                let (width, height) = (r.width(), r.height());
+                let halvings = image_cache::halvings(width, height, target_width, target_height);
+                let key = halvings.map(|k| {
+                    let stream = r.stream();
+                    image_cache::key(&stream.raw_data(), stream.dict().data(), k)
+                });
+                let decoded = if let Some(kept) = key.and_then(image_cache::get) {
+                    Some((kept, None))
+                } else {
+                    let scaler = &self.global.scaler;
+                    let mut decoded = None;
+                    r.with_rgba(
+                        |image, alpha| {
+                            // Only an image decoded at its own size, without transparency.
+                            let image = match (key, halvings) {
+                                (Some(key), Some(k))
+                                    if alpha.is_none()
+                                        && image.scale_factors() == (1.0, 1.0)
+                                        && (image.width(), image.height()) == (width, height) =>
+                                {
+                                    let channels = match &image {
+                                        ImageData::Rgb(_) => 3,
+                                        ImageData::Luma(_) => 1,
+                                    };
+                                    // The next larger copy too: the editor samples colours at
+                                    // 72 dpi first, then shows the pages at 144 dpi.
+                                    if k > 1 && image_cache::keeps(width, height, k - 1, channels) {
+                                        image_cache::put(key.with_halvings(k - 1), &halve_image(scaler, &image, k - 1));
+                                    }
+                                    // A copy too large to keep is not worth making: drawn as before.
+                                    if image_cache::keeps(width, height, k, channels) {
+                                        let halved = halve_image(scaler, &image, k);
+                                        image_cache::put(key, &halved);
+                                        halved
+                                    } else {
+                                        image
+                                    }
+                                }
+                                _ => image,
+                            };
+                            decoded = Some((image, alpha));
+                        },
+                        Some((target_width, target_height)),
+                    );
+                    decoded
+                };
+                if let Some((image, alpha)) = decoded {
+                    let (sx, sy) = image.scale_factors();
+                    transform *= Affine::scale_non_uniform(sx as f64, sy as f64);
+                    self.ctx.set_transform(transform);
+                    self.draw_image(image, alpha);
+                }
             }
         }
 
@@ -580,9 +626,48 @@ impl<S: Simd> Splat4thExt for u8x32<S> {
     }
 }
 
+/// `image` halved `halvings` times (PDF Edit, see `image_cache`), covering the same area.
+fn halve_image(scaler: &Scaler, image: &ImageData, halvings: u32) -> ImageData {
+    let (width, height) = (image.width(), image.height());
+    let (new_width, new_height) = image_cache::halved(width, height, halvings);
+    let (sx, sy) = image.scale_factors();
+    let scale_factors = (
+        sx * width as f32 / new_width as f32,
+        sy * height as f32 / new_height as f32,
+    );
+    match image {
+        ImageData::Rgb(d) => ImageData::Rgb(RgbData {
+            data: resize_image_slice(scaler, &d.data, width, height, new_width, new_height, ImagePixelFormat::Rgb),
+            width: new_width,
+            height: new_height,
+            interpolate: d.interpolate,
+            scale_factors,
+        }),
+        ImageData::Luma(d) => ImageData::Luma(LumaData {
+            data: resize_image_slice(scaler, &d.data, width, height, new_width, new_height, ImagePixelFormat::Luma),
+            width: new_width,
+            height: new_height,
+            interpolate: d.interpolate,
+            scale_factors,
+        }),
+    }
+}
+
 fn resize_image_data(
     scaler: &Scaler,
     data: Vec<u8>,
+    src_width: u32,
+    src_height: u32,
+    new_width: u32,
+    new_height: u32,
+    pixel_format: ImagePixelFormat,
+) -> Vec<u8> {
+    resize_image_slice(scaler, &data, src_width, src_height, new_width, new_height, pixel_format)
+}
+
+fn resize_image_slice(
+    scaler: &Scaler,
+    data: &[u8],
     src_width: u32,
     src_height: u32,
     new_width: u32,
@@ -626,7 +711,7 @@ fn resize_image_data(
 
 fn resize_image_data_impl<const N: usize>(
     scaler: &Scaler,
-    data: Vec<u8>,
+    data: &[u8],
     src_width: u32,
     src_height: u32,
     new_width: u32,
@@ -636,7 +721,7 @@ fn resize_image_data_impl<const N: usize>(
     let source_size = ImageSize::new(src_width as usize, src_height as usize);
     let target_size = ImageSize::new(new_width as usize, new_height as usize);
     let src =
-        ImageStore::<u8, N>::from_slice(&data, src_width as usize, src_height as usize).unwrap();
+        ImageStore::<u8, N>::from_slice(data, src_width as usize, src_height as usize).unwrap();
     let mut out = vec![0; new_width as usize * new_height as usize * N];
     let mut dst =
         ImageStoreMut::<u8, N>::from_slice(&mut out, new_width as usize, new_height as usize)

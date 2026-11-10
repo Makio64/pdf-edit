@@ -664,6 +664,14 @@ code {
   margin-top: 28px;
 }
 
+/* What the current version brings, in one sentence (dl.news: rewritten at each release). */
+.news {
+  max-width: 40em;
+  margin: 10px auto 0;
+  font-size: 17px;
+  text-wrap: balance;
+}
+
 .alt-link {
   margin-top: 28px;
   font-size: 18px;

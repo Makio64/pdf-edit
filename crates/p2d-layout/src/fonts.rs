@@ -832,13 +832,19 @@ mod system {
             }
             Mutex::new(initial)
         });
-        if let Ok(mut guard) = set.lock() {
-            if !guard.insert(key.clone()) {
-                return Vec::new();
-            }
-            let persisted: String = guard.iter().map(|s| format!("{s}\n")).collect();
-            let _ = std::fs::write(&cache_file, persisted);
+        // Tried once per run. Remembered for the next runs only once Google has answered (with the
+        // files, or « no such family »): a Mac that was offline tries again next time.
+        if let Ok(mut guard) = set.lock()
+            && !guard.insert(key.clone())
+        {
+            return Vec::new();
         }
+        let remember = || {
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&cache_file) {
+                let _ = writeln!(file, "{key}");
+            }
+        };
 
         let fetch_family = match base_key.as_str() {
             "calibri" => "Carlito",
@@ -857,11 +863,17 @@ mod system {
         else {
             return Vec::new();
         };
+        // `curl -f` exits with 22 when Google answers with an error: it has no such family.
+        if out.status.success() || out.status.code() == Some(22) {
+            remember();
+        }
         if !out.status.success() {
             return Vec::new();
         }
         let css = String::from_utf8_lossy(&out.stdout);
         let slug: String = base.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        // (file to write, URL, family name, bold, italic) of each style not installed yet.
+        let mut wanted: Vec<(PathBuf, &str, String, bool, bool)> = Vec::new();
         let mut installed = Vec::new();
 
         for block in css.split("@font-face") {
@@ -896,25 +908,33 @@ mod system {
             };
             let dest = fonts_dir.join(format!("{slug}-{style_suffix}.ttf"));
             if dest.exists() {
-                register_macos_font(&dest);
                 installed.push(dest);
-                continue;
+            } else {
+                wanted.push((dest, ttf_url, target_family, target_bold, italic));
             }
-            let Ok(ttf_out) = Command::new("/usr/bin/curl")
-                .args(["-fsSL", "--max-time", "6", ttf_url])
-                .output()
-            else {
-                continue;
-            };
-            if !ttf_out.status.success() || ttf_out.stdout.len() < 256 {
-                continue;
-            }
-            let bytes = relabel_ttf(&ttf_out.stdout, &target_family, target_bold, italic)
-                .unwrap_or(ttf_out.stdout);
-            if std::fs::write(&dest, &bytes).is_ok() {
-                register_macos_font(&dest);
-                installed.push(dest);
-            }
+        }
+
+        // Every style at once: one after the other, Montserrat's 14 files took 4.5 s against 0.6 s.
+        let downloaded: Vec<PathBuf> = std::thread::scope(|scope| {
+            let jobs: Vec<_> = wanted
+                .iter()
+                .map(|(dest, url, target_family, bold, italic)| {
+                    scope.spawn(move || {
+                        let out = Command::new("/usr/bin/curl")
+                            .args(["-fsSL", "--max-time", "8", url])
+                            .output()
+                            .ok()
+                            .filter(|o| o.status.success() && o.stdout.len() >= 256)?;
+                        let bytes = relabel_ttf(&out.stdout, target_family, *bold, *italic).unwrap_or(out.stdout);
+                        std::fs::write(dest, &bytes).ok().map(|()| dest.clone())
+                    })
+                })
+                .collect();
+            jobs.into_iter().filter_map(|job| job.join().ok().flatten()).collect()
+        });
+        installed.extend(downloaded);
+        for path in &installed {
+            register_macos_font(path);
         }
         installed
     }

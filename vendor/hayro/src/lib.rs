@@ -1,4 +1,5 @@
-// Modified for PDF Edit: adds RenderSettings::skip_text and skip_text_max_angle_deg (see vendor/hayro/Cargo.toml).
+// Modified for PDF Edit: adds RenderSettings::skip_text and skip_text_max_angle_deg, and keeps big
+// images decoded once (`image_cache`); see vendor/hayro/Cargo.toml.
 /*!
 A crate for rendering PDF files.
 
@@ -65,6 +66,7 @@ use vello_cpu::{Mask, Pixmap, RenderContext, peniko};
 mod clip;
 mod glyph;
 mod image;
+mod image_cache;
 mod mask;
 mod paint;
 mod path;
